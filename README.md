@@ -1,6 +1,6 @@
 # gain
 
-Run `gh` with a GitHub App installation token. macOS only.
+Run `gh` with a GitHub App installation token. macOS, and Linux including WSL (Ubuntu).
 
 The App's private key lives only inside `gain agent`: in memory while unlocked, and on disk only encrypted with your passphrase (`~/.local/share/gain/vault`). Other commands get a 1-hour token from the agent over a user-only Unix socket; nothing ever returns the key.
 
@@ -13,6 +13,16 @@ gain agent unlock                      # once per login; the first time chooses 
 gain setup --client-id Iv23liXXXXXXXXXXXXXX --private-key-path app.private-key.pem
 rm app.private-key.pem                 # the vault is now the only copy
 ```
+
+On Linux and WSL the cask works with Homebrew on Linux too. Without Homebrew, install the static binary from the GitHub release (needs `gh`, which gain runs anyway), then continue with `gain agent install` as above:
+
+```sh
+gh release download -R mkusaka/gain -p "gain-*-linux-$(uname -m).tar.gz"
+gh attestation verify gain-*-linux-*.tar.gz -R mkusaka/gain
+tar -xzf gain-*-linux-*.tar.gz && install -m 0755 gain ~/.local/bin/gain && rm gain gain-*-linux-*.tar.gz
+```
+
+`gain agent install` registers a systemd user unit. On WSL that needs systemd (`[boot]` `systemd=true` in `/etc/wsl.conf`, then `wsl --shutdown`; the default on current Ubuntu images); without it run `gain agent start &` yourself.
 
 `--client-id` is the App's Client ID (the numeric App ID also works). The installation is found automatically when there is only one; otherwise pass `--installation-id`. Grant the App only what you need; `gh pr list` needs **Issues: read**. Run `setup` again after changing permissions.
 
@@ -59,7 +69,7 @@ git config --global --add credential.https://github.com/org.helper '!gain --prof
 gain agent start | stop        # foreground; starts locked
 gain agent unlock | lock       # lock forgets the key and tokens
 gain agent status              # locked/unlocked and the agent's version
-gain agent install | uninstall # launchd: start at login
+gain agent install | uninstall # start at login: launchd (macOS), systemd user unit (Linux)
 gain agent reset               # forgot the passphrase: delete the vault
 ```
 
@@ -69,7 +79,18 @@ Without a running, unlocked agent no command gets a token. Upgrades (`brew upgra
 
 - **Protected**: the private key. Malware running as you can't copy it to mint tokens elsewhere.
 - **Not protected**: while unlocked, any process running as you can ask the agent for a token (valid up to 1 hour). `gain agent lock` closes that window.
-- **Out of scope**: root, SIP turned off, a keylogger, or anything that can replace the `gain` binary or the launchd plist.
+- **Out of scope**: root, SIP turned off, a keylogger, or anything that can replace the `gain` binary or the launchd plist (systemd unit on Linux).
+
+### Linux and WSL
+
+Linux has no hardened runtime; the same two guarantees come from elsewhere, and the agent refuses to start without them:
+
+- **No reading its memory**: every gain process marks itself non-dumpable (`PR_SET_DUMPABLE=0`) first thing, so a same-user process can neither `ptrace` it nor read `/proc/<pid>/mem`, and a crash leaves no core dump. The agent also refuses to start if it is already being traced.
+- **No library injection**: the release binary is statically linked (musl), so there is no dynamic loader to honor `LD_PRELOAD`. A dynamically linked build (plain `cargo build`) refuses to run the agent.
+
+On top of the out-of-scope list above: anything with `CAP_SYS_PTRACE`, and swap (keys in memory can be paged out). On **WSL**, the Windows side counts as root: any Windows process running as you can run `wsl.exe -u root` without a password, so WSL protects the key from Linux processes, not from malware on Windows. WSL also shuts the distribution down when idle, which stops the agent; `gain agent unlock` again after that.
+
+Both are checked by [`scripts/security-check.sh`](scripts/security-check.sh) on Linux too (in CI and on the release binaries), and HTTPS there uses rustls on the same aws-lc-rs with the system trust store.
 
 ### Why Rust
 
@@ -79,7 +100,7 @@ Keeping the key "only in the agent's memory" depends on macOS refusing debuggers
 - one ~7 MB binary, no runtime or script next to it;
 - the vault key, private keys and tokens are zeroized when no longer needed.
 
-Crypto comes from aws-lc-rs and RustCrypto's scrypt, HTTPS from Apple's Security.framework. The vault and socket protocol are unchanged from 0.4.
+Crypto comes from aws-lc-rs and RustCrypto's scrypt, HTTPS from Apple's Security.framework (on Linux, rustls on aws-lc-rs). The vault and socket protocol are unchanged from 0.4.
 
 [`scripts/security-check.sh`](scripts/security-check.sh) proves it on a built binary: no entitlements, `lldb` can't attach to the agent, `DYLD_INSERT_LIBRARIES` is ignored, an unhardened copy refuses to start, files are 0700/0600. CI and releases run it; GitHub's runners have SIP off, so the `lldb`/`DYLD` checks run only locally.
 
@@ -96,4 +117,11 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo nextest run
 scripts/security-check.sh target/release/gain     # needs SIP on; run before tagging
 ```
 
-Release: push a `vX.Y.Z` tag; [release.yml](.github/workflows/release.yml) builds, signs, checks, notarizes and publishes to GitHub, npm (trusted publishing) and `mkusaka/homebrew-tap` (the cask is [packaging/homebrew/gain.rb](packaging/homebrew/gain.rb); edit it here, not in the tap). `gh workflow run Release` does everything but publishing. Secrets (environment `release`): `APPLE_DEVELOPER_ID_P12_BASE64`, `APPLE_DEVELOPER_ID_P12_PASSWORD`, `APPLE_KEYCHAIN_PASSWORD`, `APPLE_APP_STORE_CONNECT_API_KEY_BASE64`, `APPLE_APP_STORE_CONNECT_ISSUER_ID`, `APPLE_APP_STORE_CONNECT_KEY_ID`, `HOMEBREW_TAP_TOKEN`.
+On Linux (`sudo apt-get install musl-tools`), build the static binary; the agent refuses a dynamically linked one:
+
+```sh
+cargo build --release --target "$(uname -m)-unknown-linux-musl"
+scripts/security-check.sh target/$(uname -m)-unknown-linux-musl/release/gain
+```
+
+Release: push a `vX.Y.Z` tag; [release.yml](.github/workflows/release.yml) builds, signs, checks, notarizes and publishes to GitHub (plus static Linux binaries for x86_64 and aarch64), npm (trusted publishing) and `mkusaka/homebrew-tap` (the cask is [packaging/homebrew/gain.rb](packaging/homebrew/gain.rb); edit it here, not in the tap). `gh workflow run Release` does everything but publishing. Secrets (environment `release`): `APPLE_DEVELOPER_ID_P12_BASE64`, `APPLE_DEVELOPER_ID_P12_PASSWORD`, `APPLE_KEYCHAIN_PASSWORD`, `APPLE_APP_STORE_CONNECT_API_KEY_BASE64`, `APPLE_APP_STORE_CONNECT_ISSUER_ID`, `APPLE_APP_STORE_CONNECT_KEY_ID`, `HOMEBREW_TAP_TOKEN`.

@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-15, macos-26, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -26,6 +26,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install # the one pinned in rust-toolchain.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y musl-tools # the static (musl) build README "Linux and WSL" relies on
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
@@ -37,8 +39,16 @@ jobs:
       # this on the Developer ID signed binary). SIP is off on these runners, so the lldb and
       # DYLD_INSERT_LIBRARIES checks are skipped with a warning; run them locally (README).
       - name: Security check
+        if: runner.os == 'macOS'
         run: |
           cargo build --locked
           codesign -s - -f -o runtime target/debug/gain
           sudo DevToolsSecurity -enable
           scripts/security-check.sh target/debug/gain
+      # Linux: a static musl build, non-dumpable agent, LD_PRELOAD ignored (README "Linux and WSL").
+      - name: Security check (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          target="$(uname -m)-unknown-linux-musl"
+          cargo build --locked --target "$target"
+          scripts/security-check.sh "target/$target/debug/gain"

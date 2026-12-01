@@ -1,13 +1,13 @@
-// Run `gh` with a GitHub App installation token in GH_TOKEN. macOS only.
+// Run `gh` with a GitHub App installation token in GH_TOKEN. macOS and Linux (WSL included).
 // Private keys live only inside `gain agent`, encrypted at rest with a passphrase; clients get tokens.
-// Usage: gain agent start | unlock | lock | stop | status | install | uninstall (launchd) | reset
+// Usage: gain agent start | unlock | lock | stop | status | install | uninstall (launchd/systemd) | reset
 //        gain [--profile NAME] setup --client-id ID [--installation-id ID] --private-key-path FILE
 //        gain [--profile NAME] <gh args...>   e.g. gain --profile work pr list -R org/repo
 //        gain [--profile NAME] token [--min-ttl MINUTES]   print the token (for curl, scripts, ...)
 //        gain [--profile NAME] revoke         revoke the cached token (e.g. after it leaked)
 //        gain [--profile NAME] credential get git credential helper (see README)
 //        gain profile list | gain profile remove NAME
-//        gain migrate-keychain                move profiles from gain <= 0.3's Keychain items
+//        gain migrate-keychain                move profiles from gain <= 0.3's Keychain items (macOS)
 // Profile defaults to $GH_APP_PROFILE, then "default".
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -64,6 +64,13 @@ fn socket_path() -> PathBuf {
 }
 fn plist_path() -> PathBuf {
     home().join(format!("Library/LaunchAgents/{LABEL}.plist"))
+}
+const UNIT: &str = "gain-agent.service";
+fn unit_path() -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home().join(".config"), PathBuf::from);
+    config.join("systemd/user").join(UNIT)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -230,13 +237,21 @@ fn is_github_https(request: &str) -> bool {
 
 fn github(method: &str, path: &str, bearer: &str) -> R<(u16, Zeroizing<String>)> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    #[cfg(target_os = "macos")]
+    let provider = TlsProvider::NativeTls;
+    #[cfg(target_os = "linux")]
+    let provider = {
+        // ureq takes the process default; an Err only means it is already installed.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        TlsProvider::Rustls
+    };
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         // The agent serves other clients meanwhile, but a hung request would pin its profile.
         .timeout_global(Some(Duration::from_secs(30)))
         .tls_config(
             TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
+                .provider(provider)
                 .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )
@@ -517,6 +532,7 @@ fn call(req: Value) -> R<Map<String, Value>> {
 
 // Mach-O code signature of this binary: hardened runtime on, nothing that lets another
 // same-user process attach a debugger or inject a library (README "Why Rust").
+#[cfg(target_os = "macos")]
 fn check_hardened(info: &str) -> bool {
     let runtime = info
         .split("flags=0x")
@@ -533,11 +549,29 @@ fn check_hardened(info: &str) -> bool {
         .any(|e| info.contains(e))
 }
 
-fn start_agent() -> R<()> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+// Linux has no hardened runtime. Every gain process is made non-dumpable first thing (main), so
+// a same-user process can't ptrace it or read /proc/<pid>/mem and a crash leaves no core dump.
+#[cfg(target_os = "linux")]
+fn harden() -> R<()> {
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(format!(
+            "prctl(PR_SET_DUMPABLE): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn harden() -> R<()> {
+    Ok(())
+}
+
+// What the agent needs before it holds a key; on macOS the hardened runtime (README "Why Rust").
+#[cfg(target_os = "macos")]
+fn check_agent(exe: &Path) -> R<()> {
     let sig = Command::new("codesign")
         .args(["-dv", "--entitlements", "-"])
-        .arg(&exe)
+        .arg(exe)
         .output()
         .map_err(|e| format!("codesign: {e}"))?;
     let info = format!(
@@ -551,6 +585,31 @@ fn start_agent() -> R<()> {
             exe.display()
         ));
     }
+    Ok(())
+}
+
+// On Linux: a static binary, since the dynamic loader runs LD_PRELOAD libraries before main (and
+// harden) gets a say; and no tracer, since one attached before harden stays attached.
+#[cfg(target_os = "linux")]
+fn check_agent(exe: &Path) -> R<()> {
+    if unsafe { libc::getauxval(libc::AT_BASE) } != 0 {
+        return Err(format!(
+            "{} is dynamically linked, so LD_PRELOAD can inject code into the agent; use the release binary or build for a *-unknown-linux-musl target",
+            exe.display()
+        ));
+    }
+    let status = fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    if !status
+        .lines()
+        .any(|l| l.split_whitespace().eq(["TracerPid:", "0"]))
+    {
+        return Err("the agent is being traced (ptrace); refusing to start".into());
+    }
+    Ok(())
+}
+
+fn start_agent() -> R<()> {
+    check_agent(&std::env::current_exe().map_err(|e| e.to_string())?)?;
     let dir = dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
@@ -660,6 +719,43 @@ fn launchd_plist(args: &[String], log: &str) -> String {
     )
 }
 
+// systemd (Linux, and WSL with systemd on) does the same as a user unit; log: the user journal.
+// Quoted, with systemd's specifiers (%) and variables ($) escaped.
+fn systemd_unit(args: &[String]) -> String {
+    let exec: Vec<String> = args
+        .iter()
+        .map(|a| {
+            let a = a
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('%', "%%")
+                .replace('$', "$$");
+            format!("\"{a}\"")
+        })
+        .collect();
+    format!(
+        "[Unit]\nDescription=gain agent\n\n[Service]\nExecStart={}\n\n[Install]\nWantedBy=default.target\n",
+        exec.join(" ")
+    )
+}
+
+fn systemctl(args: &[&str]) -> R<()> {
+    let r = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if r.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "systemctl --user {} failed: {}On WSL, turn systemd on ([boot] systemd=true in /etc/wsl.conf, then wsl --shutdown), or run the agent yourself: gain agent start &",
+        args.join(" "),
+        String::from_utf8_lossy(&r.stderr)
+    ))
+}
+
 fn launchctl(args: &[&str]) -> std::process::Output {
     Command::new("launchctl")
         .args(args)
@@ -685,8 +781,23 @@ fn stable_copy(me: &Path, dir: &Path) -> R<PathBuf> {
     Ok(copy)
 }
 
+// Stops and forgets an installed agent; returns the launchd plist or systemd unit.
+fn unregister_agent() -> PathBuf {
+    if cfg!(target_os = "linux") {
+        let _ = systemctl(&["disable", "--now", UNIT]);
+        let unit = unit_path();
+        let _ = fs::remove_file(&unit);
+        let _ = systemctl(&["daemon-reload"]);
+        return unit;
+    }
+    launchctl(&["bootout", &format!("gui/{}/{LABEL}", uid())]);
+    let plist = plist_path();
+    let _ = fs::remove_file(&plist);
+    plist
+}
+
 fn install_agent() -> R<String> {
-    launchctl(&["bootout", &format!("gui/{}/{LABEL}", uid())]); // replace an older install
+    unregister_agent(); // replace an older install
     if call(json!({ "cmd": "status" })).is_ok() {
         return Err("an agent is already running; stop it first: gain agent stop".into());
     }
@@ -706,10 +817,21 @@ fn install_agent() -> R<String> {
     } else {
         me.display().to_string()
     };
+    let args = [program, "agent".into(), "start".into()];
+    if cfg!(target_os = "linux") {
+        let unit = unit_path();
+        fs::create_dir_all(unit.parent().unwrap()).map_err(|e| e.to_string())?;
+        fs::write(&unit, systemd_unit(&args)).map_err(|e| e.to_string())?;
+        systemctl(&["daemon-reload"])?;
+        systemctl(&["enable", "--now", UNIT])?;
+        return Ok(format!(
+            "installed {}; the agent starts at login (log: journalctl --user -u {UNIT}). Now run: gain agent unlock",
+            unit.display()
+        ));
+    }
     let log = home().join("Library/Logs/gain-agent.log");
     let plist = plist_path();
     fs::create_dir_all(plist.parent().unwrap()).map_err(|e| e.to_string())?;
-    let args = [program, "agent".into(), "start".into()];
     fs::write(&plist, launchd_plist(&args, &log.display().to_string()))
         .map_err(|e| e.to_string())?;
     let r = launchctl(&[
@@ -731,11 +853,9 @@ fn install_agent() -> R<String> {
 }
 
 fn uninstall_agent() -> String {
-    launchctl(&["bootout", &format!("gui/{}/{LABEL}", uid())]);
-    let plist = plist_path();
-    let _ = fs::remove_file(&plist);
+    let path = unregister_agent();
     let _ = fs::remove_dir_all(dir().join("bin")); // the copy an npm install runs (stable_copy)
-    format!("removed {} and stopped the agent", plist.display())
+    format!("removed {} and stopped the agent", path.display())
 }
 
 // A brew upgrade doesn't restart the agent, so it may still run the previous binary.
@@ -818,6 +938,9 @@ fn list_profiles(dump: &str) -> Vec<String> {
 }
 
 fn migrate_keychain() -> R<String> {
+    if !cfg!(target_os = "macos") {
+        return Err("migrate-keychain is for gain <= 0.3 on macOS".into());
+    }
     let security = |args: &[&str]| {
         Command::new("security")
             .args(args)
@@ -1095,7 +1218,7 @@ fn run(args: Vec<String>) -> R<()> {
 }
 
 fn main() {
-    if let Err(e) = run(std::env::args().skip(1).collect()) {
+    if let Err(e) = harden().and_then(|_| run(std::env::args().skip(1).collect())) {
         eprintln!("gain: {e}");
         exit(1);
     }
@@ -1324,6 +1447,13 @@ mod tests {
     }
 
     #[test]
+    fn systemd_unit_quotes_and_escapes_paths() {
+        let unit = systemd_unit(&args(&["/a b/50%$x\"\\/gain", "agent", "start"]));
+        assert!(unit.contains(r#"ExecStart="/a b/50%%$$x\"\\/gain" "agent" "start""#));
+        assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
     fn launchd_plist_escapes_paths() {
         let xml = launchd_plist(&args(&["/a&b/gain", "/x<y"]), "/l.log");
         assert!(xml.contains("<string>/a&amp;b/gain</string><string>/x&lt;y</string>"));
@@ -1383,6 +1513,7 @@ mod tests {
         assert!(err.contains("1 (a), 2 (b)"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn check_hardened_requires_runtime_without_attach_or_injection_entitlements() {
         let signed = "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7\n";

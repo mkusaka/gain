@@ -5,7 +5,7 @@ description: Launch and drive the gain CLI (GitHub App token wrapper for gh) fro
 
 # verify-gain
 
-gain is a macOS-only CLI (`src/main.rs`, one file). The user touches it in a terminal: a long-running `gain agent` holds the App key, every other command talks to it over a Unix socket. This skill runs a private agent from this checkout and drives it through tmux with `drive.sh`.
+gain is a macOS (and Linux) CLI; this skill covers macOS (`src/main.rs`, one file). The user touches it in a terminal: a long-running `gain agent` holds the App key, every other command talks to it over a Unix socket. This skill runs a private agent from this checkout and drives it through tmux with `drive.sh`.
 
 **Isolation.** Every gain path hangs off `$HOME` (`$HOME/.local/share/gain/{vault,agent.sock}`), so each run gets its own `HOME=/tmp/gain-vfy.XXXXXX` and never touches the user's real agent or vault. The repo's `skills/gain/SKILL.md` forbids agents from running `gain agent ...`/`setup`/`profile remove`; that rule protects the _user's_ instance. The run instance is yours: drive it freely, but only through `drive.sh` or with `HOME=$RUN` set.
 

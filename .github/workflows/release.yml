@@ -145,15 +145,6 @@ jobs:
             bin: { gain: "bin/gain" }, os: ["darwin"], cpu: ["arm64", "x64"]
           }' > npm/package.json
           npm pack --dry-run ./npm
-      # The cask lives in this repo (packaging/homebrew/gain.rb); the tap gets the filled-in file.
-      - name: Render the Homebrew cask
-        shell: bash
-        run: |
-          sha256=$(shasum -a 256 "gain-$VERSION-darwin-universal.tar.gz" | awk '{print $1}')
-          sed -e "s/^  version \".*\"/  version \"$VERSION\"/" -e "s/^  sha256 \".*\"/  sha256 \"$sha256\"/" \
-            packaging/homebrew/gain.rb > gain.rb
-          grep -qF "version \"$VERSION\"" gain.rb && grep -qF "sha256 \"$sha256\"" gain.rb
-          ruby -c gain.rb
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: env.PUBLISH == 'true'
         with:
@@ -165,14 +156,6 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" gain-*.tar.gz \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "gain $GITHUB_REF_NAME" --generate-notes
-      - name: Update Homebrew tap
-        if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          current=$(gh api repos/mkusaka/homebrew-tap/contents/Casks/gain.rb --jq .sha)
-          gh api -X PUT repos/mkusaka/homebrew-tap/contents/Casks/gain.rb \
-            -f message="bump gain to $VERSION" -f content="$(base64 -i gain.rb)" -f sha="$current"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: env.PUBLISH == 'true'
         with:
@@ -187,3 +170,90 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP"/developer-id-application.p12 "$RUNNER_TEMP"/AuthKey_*.p8
           if [[ -n "${KEYCHAIN_PATH:-}" ]]; then security delete-keychain "$KEYCHAIN_PATH" || true; fi
+
+  # Static (musl) Linux binaries, for Linux and WSL (README "Linux and WSL"), added to the release above.
+  linux:
+    needs: release
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      PUBLISH: ${{ github.event_name == 'push' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No build cache: a poisoned cache would end up in the shipped binary.
+      - run: rustup toolchain install # the one pinned in rust-toolchain.toml
+      - run: sudo apt-get install -y musl-tools
+      - name: Build
+        run: |
+          VERSION=0.0.0
+          if [[ "$PUBLISH" == "true" ]]; then VERSION=${GITHUB_REF_NAME#v}; fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          target="$(uname -m)-unknown-linux-musl"
+          GAIN_VERSION=$VERSION cargo build --locked --release --target "$target"
+          mkdir -p build
+          cp "target/$target/release/gain" build/gain
+          strings build/gain | grep -qF "$VERSION" # GAIN_VERSION took effect
+      - name: Security check
+        run: scripts/security-check.sh build/gain
+      - name: Package
+        run: |
+          tar -C build -czf "gain-$VERSION-linux-$(uname -m).tar.gz" gain
+          sha256sum gain-*.tar.gz
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: env.PUBLISH == 'true'
+        with:
+          subject-path: gain-*.tar.gz
+      - name: Upload to the GitHub release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" gain-*.tar.gz --repo "$GITHUB_REPOSITORY"
+
+  # The cask lives in this repo (packaging/homebrew/gain.rb); the tap gets the filled-in file, with
+  # the sha256 of each archive now on the release (macOS from `release`, Linux from `linux`).
+  tap:
+    needs: linux
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Render the Homebrew cask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p 'gain-*.tar.gz'
+          args=(-e "s/^  version \".*\"/  version \"$VERSION\"/")
+          for platform in darwin-universal linux-x86_64 linux-aarch64; do
+            sha256=$(sha256sum "gain-$VERSION-$platform.tar.gz" | awk '{print $1}')
+            # Each sha256 is the line after its url.
+            args+=(-e "/-$platform\.tar\.gz\"/{n;s/sha256 \".*\"/sha256 \"$sha256\"/}")
+            shas+=("$sha256")
+          done
+          sed "${args[@]}" packaging/homebrew/gain.rb > gain.rb
+          grep -qF "version \"$VERSION\"" gain.rb
+          for sha256 in "${shas[@]}"; do grep -qF "sha256 \"$sha256\"" gain.rb; done
+          ruby -c gain.rb
+      - name: Update Homebrew tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          current=$(gh api repos/mkusaka/homebrew-tap/contents/Casks/gain.rb --jq .sha)
+          gh api -X PUT repos/mkusaka/homebrew-tap/contents/Casks/gain.rb \
+            -f message="bump gain to $VERSION" -f content="$(base64 -w0 gain.rb)" -f sha="$current"
