@@ -243,6 +243,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Render the Homebrew cask
+        shell: bash # pipefail: a failed sha256sum must fail the step
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
