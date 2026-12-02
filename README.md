@@ -14,7 +14,7 @@ gain setup --client-id Iv23liXXXXXXXXXXXXXX --private-key-path app.private-key.p
 rm app.private-key.pem                 # the vault is now the only copy
 ```
 
-On Linux and WSL the cask works with Homebrew on Linux too. Without Homebrew, install the static binary from the GitHub release (needs `gh`, which gain runs anyway), then continue with `gain agent install` as above:
+On Linux and WSL the cask and the npm package work too. Without either, install the static binary from the GitHub release (needs `gh`, which gain runs anyway), then continue with `gain agent install` as above:
 
 ```sh
 gh release download -R mkusaka/gain -p "gain-*-linux-$(uname -m).tar.gz"
@@ -112,7 +112,7 @@ Crypto comes from aws-lc-rs and RustCrypto's scrypt, HTTPS from Apple's Security
 
 ### Distribution
 
-One universal binary, Developer ID signed and notarized, shipped as a Homebrew **cask** inside `Gain.app` (a formula could re-sign it) and as the npm package's `bin` (npm keeps the file as is). Archives carry a GitHub attestation (`gh attestation verify gain-*.tar.gz -R mkusaka/gain`), the npm package npm provenance. For launchd, `gain agent install` uses `/opt/homebrew/bin/gain` for the cask and a copy in `~/.local/share/gain/bin` for npm, since Node version switches delete npm installs.
+One universal binary, Developer ID signed and notarized, shipped as a Homebrew **cask** inside `Gain.app` (a formula could re-sign it) and in the npm package (npm keeps the file as is), which also carries the static Linux binaries behind a `bin` script that runs the one for the platform. Archives carry a GitHub attestation (`gh attestation verify gain-*.tar.gz -R mkusaka/gain`), the npm package npm provenance. For launchd, `gain agent install` uses `/opt/homebrew/bin/gain` for the cask and a copy in `~/.local/share/gain/bin` for npm, since Node version switches delete npm installs.
 
 ## Development
 

@@ -1,0 +1,9 @@
+#!/bin/sh
+# npm's bin: run the native binary for this platform next to this script (README "Distribution").
+f=$0
+while [ -L "$f" ]; do # npm links to this file, possibly relatively
+  l=$(readlink "$f")
+  case $l in /*) f=$l ;; *) f=$(dirname "$f")/$l ;; esac
+done
+case $(uname -s) in Darwin) p=darwin ;; *) p=linux-$(uname -m) ;; esac
+exec "$(dirname "$f")/$p/gain" "$@"

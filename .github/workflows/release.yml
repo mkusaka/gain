@@ -142,19 +142,6 @@ jobs:
         run: |
           tar -C build -czf "gain-${VERSION}-darwin-universal.tar.gz" Gain.app
           shasum -a 256 gain-*.tar.gz
-      # npm ships the same signed universal binary as its `bin` (README "Distribution").
-      - name: Package for npm
-        run: |
-          mkdir -p npm/bin
-          cp build/gain npm/bin/gain
-          cp README.md LICENSE npm/
-          jq -n --arg version "$VERSION" '{
-            name: "@mkusaka/gain", version: $version,
-            description: "Run gh with a GitHub App installation token, with the App key held by a passphrase-locked agent.",
-            license: "MIT", repository: { type: "git", url: "git+https://github.com/mkusaka/gain.git" },
-            bin: { gain: "bin/gain" }, os: ["darwin"], cpu: ["arm64", "x64"]
-          }' > npm/package.json
-          npm pack --dry-run ./npm
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: env.PUBLISH == 'true'
         with:
@@ -166,15 +153,6 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" gain-*.tar.gz \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "gain $GITHUB_REF_NAME" --generate-notes
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: env.PUBLISH == 'true'
-        with:
-          node-version: 26
-          package-manager-cache: false
-      # Trusted publishing (OIDC, id-token: write): no npm token; provenance is attached.
-      - name: Publish to npm
-        if: env.PUBLISH == 'true'
-        run: npm publish ./npm --provenance --access public
       - name: Cleanup signing assets
         if: always()
         run: |
@@ -227,6 +205,48 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$GITHUB_REF_NAME" gain-*.tar.gz --repo "$GITHUB_REPOSITORY"
+
+  # One npm package for macOS and Linux: the signed universal binary from Gain.app and the static
+  # Linux ones, all from the release, behind a launcher that picks one (README "Distribution").
+  npm:
+    needs: linux
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package for npm
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p 'gain-*.tar.gz'
+          mkdir -p npm/bin/darwin npm/bin/linux-x86_64 npm/bin/linux-aarch64
+          tar -xzf "gain-$VERSION-darwin-universal.tar.gz" -O Gain.app/Contents/Helpers/gain > npm/bin/darwin/gain
+          for arch in x86_64 aarch64; do tar -xzf "gain-$VERSION-linux-$arch.tar.gz" -C "npm/bin/linux-$arch" gain; done
+          chmod 0755 npm/bin/*/gain
+          cp packaging/npm/gain npm/bin/gain
+          cp README.md LICENSE npm/
+          jq -n --arg version "$VERSION" '{
+            name: "@mkusaka/gain", version: $version,
+            description: "Run gh with a GitHub App installation token, with the App key held by a passphrase-locked agent.",
+            license: "MIT", repository: { type: "git", url: "git+https://github.com/mkusaka/gain.git" },
+            bin: { gain: "bin/gain" }, os: ["darwin", "linux"], cpu: ["arm64", "x64"]
+          }' > npm/package.json
+          npm pack --dry-run ./npm
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      # Trusted publishing (OIDC, id-token: write): no npm token; provenance is attached.
+      - name: Publish to npm
+        run: npm publish ./npm --provenance --access public
 
   # The cask lives in this repo (packaging/homebrew/gain.rb); the tap gets the filled-in file, with
   # the sha256 of each archive now on the release (macOS from `release`, Linux from `linux`).
