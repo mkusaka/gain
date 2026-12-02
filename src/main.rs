@@ -765,6 +765,9 @@ fn launchd_plist(args: &[String], log: &str) -> String {
 
 // systemd (Linux, and WSL with systemd on) does the same as a user unit; log: the user journal.
 // Quoted, with systemd's specifiers (%) and variables ($) escaped.
+// Restart=on-abnormal: bring the agent back after a signal kill (the OOM killer on a busy WSL
+// took it down for hours), so clients see "locked" instead of "not running". A normal exit or a
+// broken ExecStart path (gain moved) is not restarted, unlike launchd's KeepAlive.
 fn systemd_unit(args: &[String]) -> String {
     let exec: Vec<String> = args
         .iter()
@@ -779,7 +782,7 @@ fn systemd_unit(args: &[String]) -> String {
         })
         .collect();
     format!(
-        "[Unit]\nDescription=gain agent\n\n[Service]\nExecStart={}\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=gain agent\n\n[Service]\nExecStart={}\nRestart=on-abnormal\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
         exec.join(" ")
     )
 }
@@ -1502,6 +1505,7 @@ mod tests {
         let unit = systemd_unit(&args(&["/a b/50%$x\"\\/gain", "agent", "start"]));
         assert!(unit.contains(r#"ExecStart="/a b/50%%$$x\"\\/gain" "agent" "start""#));
         assert!(unit.contains("WantedBy=default.target"));
+        assert!(unit.contains("Restart=on-abnormal\nRestartSec=5"));
     }
 
     #[test]
