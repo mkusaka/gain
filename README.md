@@ -73,6 +73,8 @@ gain agent install | uninstall # start at login: launchd (macOS; asks for the pa
 gain agent reset               # forgot the passphrase: delete the vault
 ```
 
+The agent logs every request but `status` with the process that sent it and that process's parents, e.g. `gain: token work from 4242 gain <- 4240 sh <- 4231 git-remote-https <- 4230 git <- 3100 zsh`. That log is the terminal for `gain agent start`, `~/Library/Logs/gain-agent.log` (launchd) or `journalctl --user -u gain-agent` (systemd), so you can see what asked for a token while the agent was unlocked.
+
 ### Gain.app
 
 The cask also installs `Gain.app` (the CLI is inside it, `brew` links `gain` to it). It sits in the menu bar showing locked / unlocked / not running, with Unlock… and Lock, opens at login, and asks for the passphrase when it finds the agent locked; a wrong one shakes the field. It talks to the same socket as the CLI. It never creates the vault: choose the passphrase with `gain agent unlock` first. Without the app (npm), `gain agent install` has the agent ask in an `osascript` dialog instead.
@@ -89,7 +91,7 @@ Without a running, unlocked agent no command gets a token. Upgrades (`brew upgra
 
 Linux has no hardened runtime; the same two guarantees come from elsewhere, and the agent refuses to start without them:
 
-- **No reading its memory**: every gain process marks itself non-dumpable (`PR_SET_DUMPABLE=0`) first thing, so a same-user process can neither `ptrace` it nor read `/proc/<pid>/mem`, and a crash leaves no core dump. The agent also refuses to start if it is already being traced.
+- **No reading its memory**: every gain process marks itself non-dumpable (`PR_SET_DUMPABLE=0`) first thing, so a same-user process can neither `ptrace` it nor read `/proc/<pid>/mem`, and a crash leaves no core dump (`RLIMIT_CORE` is also 0, soft and hard, on Linux and macOS, so `fs.suid_dumpable` or `ulimit -c` can't bring one back; `gh` children inherit it). The agent also refuses to start if it is already being traced.
 - **No library injection**: the release binary is statically linked (musl), so there is no dynamic loader to honor `LD_PRELOAD`. A dynamically linked build (plain `cargo build`) refuses to run the agent.
 
 On top of the out-of-scope list above: anything with `CAP_SYS_PTRACE`, and swap (keys in memory can be paged out). On **WSL**, the Windows side counts as root: any Windows process running as you can run `wsl.exe -u root` without a password, so WSL protects the key from Linux processes, not from malware on Windows. WSL also shuts the distribution down when idle, which stops the agent; `gain agent unlock` again after that.

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
@@ -549,20 +550,28 @@ fn check_hardened(info: &str) -> bool {
         .any(|e| info.contains(e))
 }
 
-// Linux has no hardened runtime. Every gain process is made non-dumpable first thing (main), so
-// a same-user process can't ptrace it or read /proc/<pid>/mem and a crash leaves no core dump.
-#[cfg(target_os = "linux")]
+// Every gain process, first thing (main): no core file, whatever `ulimit -c` or
+// fs.suid_dumpable say. The hard limit too, so nothing in the process (or a gh child, which
+// inherits it) can raise it again. On Linux, which has no hardened runtime, also non-dumpable:
+// a same-user process can't ptrace it or read /proc/<pid>/mem.
 fn harden() -> R<()> {
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) } != 0 {
+        return Err(format!(
+            "setrlimit(RLIMIT_CORE): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(format!(
             "prctl(PR_SET_DUMPABLE): {}",
             std::io::Error::last_os_error()
         ));
     }
-    Ok(())
-}
-#[cfg(not(target_os = "linux"))]
-fn harden() -> R<()> {
     Ok(())
 }
 
@@ -665,6 +674,11 @@ fn serve(mut conn: UnixStream, agent: &Mutex<Agent>, sock: &Path) {
             exit(0);
         }
         Ok(req) => {
+            // Who asked for what, in the agent's log (status is polled by Gain.app: skipped).
+            if req.cmd != "status" {
+                let profile = req.profile.as_ref().and_then(Value::as_str).unwrap_or("-");
+                eprintln!("gain: {} {profile} from {}", req.cmd, peer_chain(&conn));
+            }
             let mut agent = agent.lock().unwrap_or_else(|e| e.into_inner());
             agent.handle(req)
         }
@@ -679,6 +693,86 @@ fn serve(mut conn: UnixStream, agent: &Mutex<Agent>, sock: &Path) {
     };
     let out = Zeroizing::new(format!("{body}\n"));
     let _ = conn.write_all(out.as_bytes());
+}
+
+// The peer process, then its parents up to (not including) launchd/init, as "pid name" pairs.
+// Nearly every caller is gain itself (CLI, credential helper, Gain.app); the parents say who ran it.
+// The peer is alive (it waits for our reply), but a parent that already exited cuts the chain short.
+fn peer_chain(conn: &UnixStream) -> String {
+    let mut chain = vec![];
+    let mut pid = peer_pid(conn).unwrap_or(0);
+    while pid > 1 && chain.len() < 8 {
+        let Some((ppid, name)) = proc_info(pid) else {
+            chain.push(format!("{pid} ?"));
+            break;
+        };
+        chain.push(format!("{pid} {name}"));
+        pid = ppid;
+    }
+    if chain.is_empty() {
+        return "unknown pid".into();
+    }
+    chain.join(" <- ")
+}
+
+#[cfg(target_os = "linux")]
+fn peer_pid(conn: &UnixStream) -> Option<i32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    (r == 0).then_some(cred.pid)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(conn: &UnixStream) -> Option<i32> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut len,
+        )
+    };
+    (r == 0).then_some(pid)
+}
+
+// (parent pid, name). /proc/<pid>/stat stays readable for non-dumpable processes (gain's own).
+#[cfg(target_os = "linux")]
+fn proc_info(pid: i32) -> Option<(i32, String)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // "pid (comm) state ppid ...", and comm may itself contain spaces and parentheses.
+    let (name, rest) = stat.split_once(" (")?.1.rsplit_once(") ")?;
+    let ppid = rest.split(' ').nth(1)?.parse().ok()?;
+    Some((ppid, name.to_string()))
+}
+
+#[cfg(target_os = "macos")]
+fn proc_info(pid: i32) -> Option<(i32, String)> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+    };
+    if n != size {
+        return None;
+    }
+    let text = |s: &[libc::c_char]| {
+        let b: Vec<u8> = s.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    let name = Some(text(&info.pbi_name)).filter(|n| !n.is_empty());
+    Some((info.pbi_ppid as i32, name.unwrap_or_else(|| text(&info.pbi_comm))))
 }
 
 // Read from the terminal (never a pipe), without echo unless `echo`; `read -s` restores the tty even on Ctrl-C.
@@ -1452,6 +1546,27 @@ mod tests {
             assert_eq!(claims, json!({ "iat": 940, "exp": 1540, "iss": "123" }));
         }
         assert!(create_jwt("1", "garbage", 0).unwrap_err().contains("PEM"));
+    }
+
+    #[test]
+    fn harden_drops_the_core_limit_to_zero() {
+        harden().unwrap();
+        let mut lim = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) }, 0);
+        assert_eq!((lim.rlim_cur, lim.rlim_max), (0, 0));
+    }
+
+    #[test]
+    fn peer_chain_names_the_connecting_process_and_its_parents() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let chain = peer_chain(&a);
+        let me = format!("{} ", std::process::id());
+        assert!(chain.starts_with(&me), "{chain}");
+        assert!(!chain.starts_with(&format!("{me}?")), "{chain}");
+        assert!(chain.contains(" <- "), "{chain}");
     }
 
     #[test]
