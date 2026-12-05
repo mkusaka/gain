@@ -21,14 +21,15 @@ jobs:
     permissions:
       contents: read
 
-  release:
+  # macOS and Linux build side by side; `release` publishes once both are done.
+  macos:
     needs: test
     if: github.actor == 'mkusaka'
     runs-on: macos-26
     timeout-minutes: 60
     environment: release
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     # Secrets go on the steps that use them, not the job: cargo build runs dependency build scripts.
@@ -146,29 +147,28 @@ jobs:
         if: env.PUBLISH == 'true'
         with:
           subject-path: gain-*.tar.gz
-      - name: Publish GitHub release
-        if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" gain-*.tar.gz \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "gain $GITHUB_REF_NAME" --generate-notes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gain-darwin
+          path: gain-*.tar.gz
+          if-no-files-found: error
       - name: Cleanup signing assets
         if: always()
         run: |
           rm -f "$RUNNER_TEMP"/developer-id-application.p12 "$RUNNER_TEMP"/AuthKey_*.p8
           if [[ -n "${KEYCHAIN_PATH:-}" ]]; then security delete-keychain "$KEYCHAIN_PATH" || true; fi
 
-  # Static (musl) Linux binaries, for Linux and WSL (README "Linux and WSL"), added to the release above.
+  # Static (musl) Linux binaries, for Linux and WSL (README "Linux and WSL").
   linux:
-    needs: release
+    needs: test
+    if: github.actor == 'mkusaka'
     strategy:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     env:
@@ -200,16 +200,41 @@ jobs:
         if: env.PUBLISH == 'true'
         with:
           subject-path: gain-*.tar.gz
-      - name: Upload to the GitHub release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gain-linux-${{ matrix.os }}
+          path: gain-*.tar.gz
+          if-no-files-found: error
+
+  # All archives in one release, so a failed build never leaves a release missing a platform.
+  # Runs on manual runs too (all but the publish step), to exercise the artifact hand-off.
+  release:
+    needs: [macos, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    env:
+      PUBLISH: ${{ github.event_name == 'push' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gain-*
+          merge-multiple: true
+      - run: ls gain-*-darwin-universal.tar.gz gain-*-linux-x86_64.tar.gz gain-*-linux-aarch64.tar.gz
+      - name: Publish GitHub release
         if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" gain-*.tar.gz --repo "$GITHUB_REPOSITORY"
+        run: |
+          gh release create "$GITHUB_REF_NAME" gain-*.tar.gz \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "gain $GITHUB_REF_NAME" --generate-notes
 
   # One npm package for macOS and Linux: the signed universal binary from Gain.app and the static
   # Linux ones, all from the release, behind a launcher that picks one (README "Distribution").
   npm:
-    needs: linux
+    needs: release
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -249,9 +274,9 @@ jobs:
         run: npm publish ./npm --provenance --access public
 
   # The cask lives in this repo (packaging/homebrew/gain.rb); the tap gets the filled-in file, with
-  # the sha256 of each archive now on the release (macOS from `release`, Linux from `linux`).
+  # the sha256 of each archive now on the release.
   tap:
-    needs: linux
+    needs: release
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
