@@ -761,18 +761,24 @@ fn proc_info(pid: i32) -> Option<(i32, String)> {
 fn proc_info(pid: i32) -> Option<(i32, String)> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let n = unsafe {
-        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
-    };
+    let n =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
     if n != size {
         return None;
     }
     let text = |s: &[libc::c_char]| {
-        let b: Vec<u8> = s.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        let b: Vec<u8> = s
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
         String::from_utf8_lossy(&b).into_owned()
     };
     let name = Some(text(&info.pbi_name)).filter(|n| !n.is_empty());
-    Some((info.pbi_ppid as i32, name.unwrap_or_else(|| text(&info.pbi_comm))))
+    Some((
+        info.pbi_ppid as i32,
+        name.unwrap_or_else(|| text(&info.pbi_comm)),
+    ))
 }
 
 // Read from the terminal (never a pipe), without echo unless `echo`; `read -s` restores the tty even on Ctrl-C.
