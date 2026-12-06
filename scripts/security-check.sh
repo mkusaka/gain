@@ -15,7 +15,7 @@
 #   2. the running agent is non-dumpable: /proc/<pid>/environ, which needs no ptrace attach and so
 #      is not blocked by Yama's ptrace_scope, is readable for a control process but not the agent
 #   5. as on macOS
-# Usage: scripts/security-check.sh path/to/gain   (CI: every build; release.yml: the signed binary)
+# Usage: scripts/security-check.sh path/to/gain   (CI: every build; release.yml: the release build)
 set -euo pipefail
 GAIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 T=$(mktemp -d /tmp/gain-sec.XXXXXX) # short: macOS caps Unix socket paths at 104 bytes

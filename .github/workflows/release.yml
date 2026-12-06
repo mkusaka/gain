@@ -22,7 +22,7 @@ jobs:
       contents: read
 
   # The tap token is checked here, in a job that builds nothing: a job's runner holds every secret
-  # the job references, and cargo build in `macos` runs dependency build scripts (with sudo).
+  # the job references, and cargo build in `macos-build` runs dependency build scripts (with sudo).
   preflight:
     if: github.actor == 'mkusaka'
     runs-on: ubuntu-latest
@@ -40,18 +40,20 @@ jobs:
             exit 1
           fi
 
-  # macOS and Linux build side by side; `release` publishes once both are done.
-  macos:
-    needs: [test, preflight]
+  # cargo build runs dependency build scripts (with sudo), so no job that builds holds a secret or
+  # id-token: `macos-build` and `linux` build and check; `macos` signs, notarizes and attests the one
+  # file `macos-build` hands over, and `release` attests the Linux archives and publishes once.
+  # Every hand-off is checked against the sha256 its job gives as an output: any job's code can
+  # upload or replace artifacts in this run, but not change another job's outputs.
+  macos-build:
+    needs: test
     if: github.actor == 'mkusaka'
     runs-on: macos-26
     timeout-minutes: 60
-    environment: release
     permissions:
       contents: read
-      id-token: write
-      attestations: write
-    # Secrets go on the steps that use them, not the job: cargo build runs dependency build scripts.
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
     env:
       PUBLISH: ${{ github.event_name == 'push' }}
     steps:
@@ -69,6 +71,75 @@ jobs:
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Build
+        id: build
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            GAIN_VERSION=$VERSION cargo build --locked --release --target "$target"
+          done
+          mkdir -p build
+          # One universal binary: the cask has a single url/sha256.
+          lipo -create target/aarch64-apple-darwin/release/gain target/x86_64-apple-darwin/release/gain \
+            -output build/gain
+          lipo -archs build/gain | grep -q 'x86_64 arm64'
+          strings build/gain | grep -qF "$VERSION" # GAIN_VERSION took effect
+          echo "sha256=$(shasum -a 256 build/gain | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # The protections README "Why Rust" relies on, on this build with the hardened runtime (ad-hoc,
+      # on a copy: `macos` signs build/gain as built). lldb/DYLD checks need SIP, which is off on
+      # these runners: run the script locally before tagging, README.
+      - name: Security check
+        run: |
+          cp build/gain check-gain
+          codesign --force --options runtime --sign - check-gain
+          # Smoke test the x86_64 slice through Rosetta: parse args and reach for the socket.
+          arch -x86_64 ./check-gain agent status 2>&1 | grep -q "not running"
+          sudo DevToolsSecurity -enable
+          scripts/security-check.sh check-gain
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-darwin
+          path: build/gain
+          if-no-files-found: error
+
+  # Never runs cargo, nor the binary it signs: the credentials are on disk only here.
+  macos:
+    needs: [macos-build, preflight]
+    if: github.actor == 'mkusaka'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    # Secrets go on the steps that use them, not the job.
+    env:
+      PUBLISH: ${{ github.event_name == 'push' }}
+      UNSIGNED_SHA256: ${{ needs.macos-build.outputs.sha256 }}
+    steps:
+      # For scripts/build-app.sh and app/Gain.swift (Apple frameworks only).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set version
+        run: |
+          VERSION=0.0.0
+          if [[ "$PUBLISH" == "true" ]]; then VERSION=${GITHUB_REF_NAME#v}; fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-darwin
+          path: unsigned
+      - name: Take the unsigned binary
+        run: |
+          [[ $UNSIGNED_SHA256 =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no sha256 from macos-build"; exit 1; }
+          [[ -f unsigned/gain && ! -L unsigned/gain ]] || { echo "::error::unsigned/gain is not a file"; exit 1; }
+          echo "$UNSIGNED_SHA256  unsigned/gain" | shasum -a 256 -c -
+          mkdir build
+          cp unsigned/gain build/gain
+          chmod 0755 build/gain
       - name: Validate secrets
         env:
           APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
@@ -104,6 +175,7 @@ jobs:
           security unlock-keychain -p "$APPLE_KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" \
             -f pkcs12 -T /usr/bin/codesign
+          rm -f "$P12_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
             -k "$APPLE_KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH"
@@ -111,24 +183,16 @@ jobs:
             echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
             echo "API_KEY_PATH=$API_KEY_PATH"
           } >> "$GITHUB_ENV"
-      - name: Build and sign
+      - name: Sign
         run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            GAIN_VERSION=$VERSION cargo build --locked --release --target "$target"
-          done
-          mkdir -p build
-          # One universal binary: the cask has a single url/sha256.
-          lipo -create target/aarch64-apple-darwin/release/gain target/x86_64-apple-darwin/release/gain \
-            -output build/gain
           # Hardened runtime and no entitlements, or the agent refuses to run (README "Why Rust").
           codesign --force --options runtime --timestamp \
             --keychain "$KEYCHAIN_PATH" --sign "Developer ID Application" build/gain
           codesign --verify --strict --verbose=2 build/gain
           lipo -archs build/gain | grep -q 'x86_64 arm64'
           codesign -dv --arch x86_64 build/gain 2>&1 | grep -Eq 'flags=0x[0-9a-f]+\([^)]*runtime'
-          strings build/gain | grep -qF "$VERSION" # GAIN_VERSION took effect
-          # Smoke test the x86_64 slice through Rosetta: parse args and reach for the socket.
-          arch -x86_64 build/gain agent status 2>&1 | grep -q "not running"
+          codesign -dv --entitlements - build/gain >gain-sig 2>&1
+          grep -Eq 'flags=0x[0-9a-f]+\([^)]*runtime' gain-sig && ! grep -q com.apple.security gain-sig
           # Gain.app carries the signed gain unchanged; sign the app around it (no --deep), same rules.
           scripts/build-app.sh build/gain build "$VERSION"
           codesign --force --options runtime --timestamp \
@@ -138,12 +202,6 @@ jobs:
           grep -Eq 'flags=0x[0-9a-f]+\([^)]*runtime' app-sig && ! grep -q com.apple.security app-sig
           cmp build/gain build/Gain.app/Contents/Helpers/gain
           lipo -archs build/Gain.app/Contents/MacOS/Gain | grep -q 'x86_64 arm64'
-      # The protections README "Why Rust" relies on, on the binary we ship (lldb/DYLD checks need
-      # SIP, which is off on these runners: run the script locally before tagging, README).
-      - name: Security check
-        run: |
-          sudo DevToolsSecurity -enable
-          scripts/security-check.sh build/gain
       - name: Notarize
         env:
           APPLE_APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_APP_STORE_CONNECT_ISSUER_ID }}
@@ -155,11 +213,14 @@ jobs:
             --key-id "$APPLE_APP_STORE_CONNECT_KEY_ID" \
             --issuer "$APPLE_APP_STORE_CONNECT_ISSUER_ID" \
             --timeout 1h --wait
+          rm -f "$API_KEY_PATH"
           xcrun stapler staple build/Gain.app
       - name: Package
+        id: package
         run: |
-          tar -C build -czf "gain-${VERSION}-darwin-universal.tar.gz" Gain.app
-          shasum -a 256 gain-*.tar.gz
+          archive="gain-${VERSION}-darwin-universal.tar.gz"
+          tar -C build -czf "$archive" Gain.app
+          echo "sha256=$(shasum -a 256 "$archive" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: env.PUBLISH == 'true'
         with:
@@ -175,7 +236,7 @@ jobs:
           rm -f "$RUNNER_TEMP"/developer-id-application.p12 "$RUNNER_TEMP"/AuthKey_*.p8
           if [[ -n "${KEYCHAIN_PATH:-}" ]]; then security delete-keychain "$KEYCHAIN_PATH" || true; fi
 
-  # Static (musl) Linux binaries, for Linux and WSL (README "Linux and WSL").
+  # Static (musl) Linux binaries, for Linux and WSL (README "Linux and WSL"). Attested in `release`.
   linux:
     needs: test
     if: github.actor == 'mkusaka'
@@ -186,8 +247,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write
-      attestations: write
+    # One output per architecture: each leg sets only its own.
+    outputs:
+      sha256-x86_64: ${{ steps.package.outputs.sha256-x86_64 }}
+      sha256-aarch64: ${{ steps.package.outputs.sha256-aarch64 }}
     env:
       PUBLISH: ${{ github.event_name == 'push' }}
     steps:
@@ -210,13 +273,11 @@ jobs:
       - name: Security check
         run: scripts/security-check.sh build/gain
       - name: Package
+        id: package
         run: |
-          tar -C build -czf "gain-$VERSION-linux-$(uname -m).tar.gz" gain
-          sha256sum gain-*.tar.gz
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: env.PUBLISH == 'true'
-        with:
-          subject-path: gain-*.tar.gz
+          archive="gain-$VERSION-linux-$(uname -m).tar.gz"
+          tar -C build -czf "$archive" gain
+          echo "sha256-$(uname -m)=$(sha256sum "$archive" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gain-linux-${{ matrix.os }}
@@ -224,7 +285,7 @@ jobs:
           if-no-files-found: error
 
   # All archives in one release, so a failed build never leaves a release missing a platform.
-  # Runs on manual runs too (all but the publish step), to exercise the artifact hand-off.
+  # Runs on manual runs too (all but attesting and publishing), to exercise the artifact hand-off.
   release:
     needs: [macos, linux]
     runs-on: ubuntu-latest
@@ -232,14 +293,45 @@ jobs:
     environment: release
     permissions:
       contents: write
+      id-token: write # the Linux attestations: made here, where no dependency code runs
+      attestations: write
     env:
       PUBLISH: ${{ github.event_name == 'push' }}
+      DARWIN_SHA256: ${{ needs.macos.outputs.sha256 }}
+      LINUX_X86_64_SHA256: ${{ needs.linux.outputs.sha256-x86_64 }}
+      LINUX_AARCH64_SHA256: ${{ needs.linux.outputs.sha256-aarch64 }}
     steps:
+      # Each artifact by name, and only the archive its job reported, by its sha256.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: gain-*
-          merge-multiple: true
-      - run: ls gain-*-darwin-universal.tar.gz gain-*-linux-x86_64.tar.gz gain-*-linux-aarch64.tar.gz
+          name: gain-darwin
+          path: dl/darwin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gain-linux-ubuntu-24.04
+          path: dl/linux-x86_64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gain-linux-ubuntu-24.04-arm
+          path: dl/linux-aarch64
+      - name: Take the archives
+        run: |
+          VERSION=0.0.0
+          if [[ "$PUBLISH" == "true" ]]; then VERSION=${GITHUB_REF_NAME#v}; fi
+          for v in DARWIN_SHA256 LINUX_X86_64_SHA256 LINUX_AARCH64_SHA256; do
+            [[ ${!v} =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no $v from its job"; exit 1; }
+          done
+          mv "dl/darwin/gain-$VERSION-darwin-universal.tar.gz" "dl/linux-x86_64/gain-$VERSION-linux-x86_64.tar.gz" \
+            "dl/linux-aarch64/gain-$VERSION-linux-aarch64.tar.gz" .
+          sha256sum --strict -c - <<EOF
+          $DARWIN_SHA256  gain-$VERSION-darwin-universal.tar.gz
+          $LINUX_X86_64_SHA256  gain-$VERSION-linux-x86_64.tar.gz
+          $LINUX_AARCH64_SHA256  gain-$VERSION-linux-aarch64.tar.gz
+          EOF
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: env.PUBLISH == 'true'
+        with:
+          subject-path: gain-*-linux-*.tar.gz
       - name: Publish GitHub release
         if: env.PUBLISH == 'true'
         env:
