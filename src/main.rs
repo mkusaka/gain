@@ -677,7 +677,12 @@ fn serve(mut conn: UnixStream, agent: &Mutex<Agent>, sock: &Path) {
             // Who asked for what, in the agent's log (status is polled by Gain.app: skipped).
             if req.cmd != "status" {
                 let profile = req.profile.as_ref().and_then(Value::as_str).unwrap_or("-");
-                eprintln!("gain: {} {profile} from {}", req.cmd, peer_chain(&conn));
+                eprintln!(
+                    "gain: {} {} from {}",
+                    loggable(&req.cmd),
+                    loggable(profile),
+                    peer_chain(&conn)
+                );
             }
             let mut agent = agent.lock().unwrap_or_else(|e| e.into_inner());
             agent.handle(req)
@@ -706,13 +711,19 @@ fn peer_chain(conn: &UnixStream) -> String {
             chain.push(format!("{pid} ?"));
             break;
         };
-        chain.push(format!("{pid} {name}"));
+        chain.push(format!("{pid} {}", loggable(&name)));
         pid = ppid;
     }
     if chain.is_empty() {
         return "unknown pid".into();
     }
     chain.join(" <- ")
+}
+
+// A request's cmd or profile, or a process name, as the log shows it: control characters escaped
+// and at most 64 characters, so no value can start a log line of its own (journald splits at 48K).
+fn loggable(s: &str) -> String {
+    s.chars().take(64).flat_map(char::escape_debug).collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -1573,6 +1584,16 @@ mod tests {
         assert!(chain.starts_with(&me), "{chain}");
         assert!(!chain.starts_with(&format!("{me}?")), "{chain}");
         assert!(chain.contains(" <- "), "{chain}");
+    }
+
+    #[test]
+    fn loggable_keeps_each_value_to_one_short_line() {
+        let forged = "x\ngain: token work from 4242 gain <- 3100 zsh";
+        assert_eq!(loggable(forged), forged.replace('\n', "\\n"));
+        let padded = format!("{}{forged}", " ".repeat(60_000));
+        assert_eq!(loggable(&padded), " ".repeat(64));
+        assert_eq!(loggable(&"é".repeat(200)), "é".repeat(64));
+        assert_eq!(loggable("work"), "work");
     }
 
     #[test]
